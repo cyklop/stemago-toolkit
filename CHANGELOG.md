@@ -3,6 +3,16 @@
 Alle nennenswerten Änderungen am stemago-toolkit Plugin.
 Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## 3.4.1 — 2026-11-30
+
+### Fixed
+- `block-destructive-commands`: `rm -r` zählt nur noch als Befehl. Erwähnungen in Strings und Heredocs anderer Befehle (Prompt für `fleet.py`, Commit-Message, `grep`-Muster) lösen keine Rückfrage mehr aus. Läuft im selben Befehl eine Shell oder ein Interpreter auf Text (`bash -c`, `sh`, `eval`, `ssh`, `python -c`, Heredoc in `sh`), bleibt `rm -r` darin verdächtig; `$( )` und Backticks gelten auch in Anführungszeichen als Befehl. Die Analyse liegt in `hooks/scripts/block-destructive-commands.awk`; lässt sich ein Befehl nicht lesen, gilt wie bisher der Textabgleich.
+- `block-destructive-commands`: Löschen im Git-Worktree der Session erlaubt. Die Worktree-Wurzel (`git rev-parse --show-toplevel` vom `cwd`) zählt als sicher, wenn sie zum selben Repository gehört wie das Projekt. `cd` mit Pfad in Anführungszeichen, mehrere `cd` und `$` an anderer Stelle im Befehl machen relative Ziele nicht mehr unauflösbar. Vorher reichte ein `$` irgendwo, etwa in einem Python-Heredoc, oder `cd '/pfad'` in Anführungszeichen für eine Rückfrage.
+- `block-destructive-commands`: Rückfrage beim Löschen eines ganzen Worktrees (`.claude/worktrees/<name>`, `.claude/worktrees`, `.claude`), zusätzlich zu `.git`, Projektwurzel und allem außerhalb.
+
+### Added
+- `tests/hooks/block-destructive-commands.test.sh`: 91 Fälle für Worktree, normales Repo, Text in Argumenten und weiterhin blockierte Befehle (`sh tests/hooks/block-destructive-commands.test.sh`).
+
 ## 3.4.0 — 2026-11-18
 
 Umsetzung des Talks „Rethinking Claude Code Best Practices" (Anthropic, 12.11.2026) und eines Prompt-Audits gegen Opus 5.5.

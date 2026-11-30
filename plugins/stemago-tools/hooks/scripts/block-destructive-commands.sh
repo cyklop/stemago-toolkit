@@ -201,151 +201,59 @@ check_system_destruction() {
     fi
 }
 
-# Is this absolute path (no trailing slash) clearly inside the project, the
-# session scratchpad or a temp directory? Never the root's whole content, never
-# version-control data.
-path_is_safe() {
-    local p="$1" root rest first
-    for root in "${CLAUDE_PROJECT_DIR:-}" "$SCRATCHPAD_DIR" "/tmp" "/private/tmp" "${TMPDIR:-}"; do
-        root="${root%/}"
-        # A session started in / or in the home directory has no project to protect paths by.
-        if [ -z "$root" ] || [ "$root" = "${HOME%/}" ]; then
-            continue
+# Safe roots for recursive deletion, most specific first: the project, the git
+# worktree the session runs in, the session scratchpad and the temp directories.
+# The worktree counts only when it belongs to the same repository as the
+# project (same git common dir), for example <project>/.claude/worktrees/<name>
+# in a session started with --worktree.
+safe_roots() {
+    local top common_top common_proj
+    printf '%s\n' "${CLAUDE_PROJECT_DIR:-}"
+    if [ -n "$CWD" ] && [ -d "$CWD" ] && [ -n "${CLAUDE_PROJECT_DIR:-}" ] && command -v git >/dev/null 2>&1; then
+        top=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null)
+        if [ -n "$top" ]; then
+            common_top=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+            common_proj=$(git -C "$CLAUDE_PROJECT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+            if [ -n "$common_top" ] && [ "$common_top" = "$common_proj" ]; then
+                printf '%s\n' "$top"
+            fi
         fi
-        case "$p" in
-            "$root"/*)
-                rest="${p#"$root"/}"
-                first="${rest%%/*}"
-                case "$first" in
-                    ''|*[*?[]*) return 1 ;;
-                esac
-                case "/$rest/" in
-                    */.git/*) return 1 ;;
-                esac
-                return 0
-                ;;
-        esac
-    done
-    return 1
+    fi
+    printf '%s\n' "$SCRATCHPAD_DIR" "/tmp" "/private/tmp" "${TMPDIR:-}"
 }
 
-# Can every target of every recursive rm in this command be resolved from the
-# command text alone, and does it lie inside the project, the scratchpad or a
-# temp directory? Returns 0 = clearly safe, 1 = outside or not resolvable.
-# Variables, command substitution, ~, .., braces, backslashes, a wrapped rm
-# (sudo, env, xargs, find -exec, bash -c ...) and relative paths after a cd all
-# count as not resolvable. Runs in a subshell so 'set -f' does not leak.
-rm_targets_are_safe() (
-    cmd="$1"
-    set -f
-
-    case "$cmd" in
-        *'$'*|*'`'*|*'~'*|*'..'*|*'{'*|*'\'*) return 1 ;;
-    esac
-
-    # A leading 'cd /absolute/path &&' sets the directory for the rest, as long
-    # as no further cd follows. Relative rm targets then resolve against it.
-    lead=$(printf '%s\n' "$cmd" | sed -nE '1s#^[[:space:]]*cd[[:space:]]+(/[^[:space:];&|()]*)[[:space:]]*&&(.*)$#\1#p')
-    if [ -n "$lead" ]; then
-        rest=$(printf '%s\n' "$cmd" | sed -E '1s#^[[:space:]]*cd[[:space:]]+/[^[:space:];&|()]*[[:space:]]*&&##')
-        if ! printf '%s\n' "$rest" | grep -qE '(^|[;&|(]|[[:space:]])(cd|pushd|popd)([[:space:]]|$)'; then
-            CWD="${lead%/}"
-            cmd="$rest"
-        fi
-    fi
-    [ -n "$CWD" ] || return 1
-
-    has_cd=0
-    if printf '%s\n' "$cmd" | grep -qE '(^|[;&|(]|[[:space:]])(cd|pushd|popd)([[:space:]]|$)'; then
-        has_cd=1
-    fi
-
-    # Quotes only group words. Splitting a quoted path at its spaces yields
-    # pieces that each have to be safe, so dropping the quotes cannot turn an
-    # outside path into an inside one.
-    segments=$(printf '%s\n' "$cmd" | tr -d "\"'" | tr ';&|()' '\n\n\n\n\n')
-
-    while IFS= read -r seg; do
-        set -- $seg
-        [ $# -gt 0 ] || continue
-        # 'git rm' is reversible through history.
-        [ "$1" = "git" ] && continue
-        if [ "$1" != "rm" ]; then
-            # rm behind a wrapper, with a path, or in another spelling (the
-            # default macOS file system ignores case): not resolvable here.
-            for word in "$@"; do
-                case "$word" in
-                    [rR][mM]|*/[rR][mM]) return 1 ;;
-                esac
-            done
-            continue
-        fi
-        shift
-
-        recursive=0
-        targets=""
-        for arg in "$@"; do
-            case "$arg" in
-                --recursive) recursive=1 ;;
-                --*) ;;
-                -*) case "$arg" in *[rR]*) recursive=1 ;; esac ;;
-                [0-9]'>'*|'>'*|'<'*) ;;
-                *) targets="$targets $arg" ;;
-            esac
-        done
-        [ "$recursive" -eq 1 ] || continue
-        [ -n "$targets" ] || return 1
-
-        for target in $targets; do
-            case "$target" in
-                /*) abs="$target" ;;
-                *)
-                    [ "$has_cd" -eq 0 ] || return 1
-                    target="${target#./}"
-                    first="${target%%/*}"
-                    case "$first" in
-                        ''|.|*[*?[]*) return 1 ;;
-                    esac
-                    abs="$CWD/$target"
-                    ;;
-            esac
-            while :; do
-                case "$abs" in
-                    */.) abs="${abs%/.}" ;;
-                    */) abs="${abs%/}" ;;
-                    *) break ;;
-                esac
-            done
-            case "$abs" in
-                *//*|*/./*) return 1 ;;
-            esac
-            path_is_safe "$abs" || return 1
-        done
-    done <<EOF
-$segments
-EOF
-    return 0
-)
-
 # Recursive deletion (rm -r / -R / -rf / -fr / --recursive, any flag order).
-# Inside the project, the scratchpad or a temp directory it runs. Anywhere else,
-# or when the targets cannot be resolved, the user confirms it. In permission
-# modes where nobody is asked, it stays blocked.
+# block-destructive-commands.awk reads the command like a shell: rm counts only
+# as a command, not inside quoted arguments or here-docs of other commands
+# (unless a shell or interpreter runs that text), and relative targets resolve
+# against the session cwd or a preceding 'cd /absolute/path'. Inside the
+# project, its worktree, the scratchpad or a temp directory it runs. Anywhere
+# else, or when the targets cannot be resolved, the user confirms it. In
+# permission modes where nobody is asked, it stays blocked.
 check_recursive_delete() {
-    local cmd="$1"
+    local cmd="$1" verdict awk_file
 
-    # The recursive flag must be a real option token: 'rm' anchored to a command
-    # boundary (or the end of a path such as /bin/rm), the flag preceded by
-    # whitespace and starting with a dash, and we never scan past a command
-    # separator (; & |). This avoids false positives on filenames like
-    # 'reflect-enabled'.
-    if ! printf '%s\n' "$cmd" | grep -qiE '(^|[;&|(/]|[[:space:]])rm([[:space:]][^;&|]*)?[[:space:]](-[A-Za-z]*[rR]|--recursive)'; then
+    # Cheap pre-filter: without "rm" followed by some option there is nothing to check.
+    if ! printf '%s' "$cmd" | tr -d "\"'\\\\" | tr '\n' ' ' | grep -qiE 'rm.*-'; then
         return 0
     fi
 
-    if rm_targets_are_safe "$cmd"; then
-        return 0
+    awk_file="$(dirname "$0")/block-destructive-commands.awk"
+    verdict=""
+    if [ -r "$awk_file" ]; then
+        verdict=$(printf '%s' "$cmd" | HOOK_CWD="$CWD" HOOK_ROOTS="$(safe_roots)" awk -f "$awk_file" 2>/dev/null)
     fi
+
+    case "$verdict" in
+        OK) return 0 ;;
+        ASK) ;;
+        *)
+            # Not parseable: fall back to the plain text match.
+            if ! printf '%s\n' "$cmd" | grep -qiE '(^|[;&|(/]|[[:space:]])rm([[:space:]][^;&|]*)?[[:space:]](-[A-Za-z]*[rR]|--recursive)'; then
+                return 0
+            fi
+            ;;
+    esac
 
     case "$PERMISSION_MODE" in
         bypassPermissions|dontAsk)
@@ -354,7 +262,7 @@ check_recursive_delete() {
     esac
 
     log "ASK: recursive deletion - Command: $cmd"
-    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"Recursive deletion (rm -r) outside the project, the session scratchpad and temp directories, or with targets the hook cannot resolve. Please confirm."}}'
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"Recursive deletion (rm -r) outside the project, its worktree, the session scratchpad and temp directories, of a whole worktree, or with targets the hook cannot resolve. Please confirm."}}'
     exit 0
 }
 
