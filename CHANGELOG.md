@@ -3,6 +3,24 @@
 Alle nennenswerten Änderungen am stemago-toolkit Plugin.
 Format orientiert sich an [Keep a Changelog](https://keepachangelog.com/de/1.1.0/).
 
+## 3.5.0 — 2026-12-04
+
+Weniger Fehlalarme in `block-destructive-commands`, nach Auswertung der Transkripte der letzten 14 Tage.
+
+### Changed
+- `block-destructive-commands`: Die Regeln für `git reset --hard`, `git clean -fd`, `git push --force`, `git rebase --force`, Formatieren, Shutdown/Reboot, `docker system prune` und `kubectl delete --force` laufen auf der Code-Ansicht des Tokenizers aus 3.4.1. Text in Anführungszeichen oder Heredocs anderer Programme löst keine Regel mehr aus, etwa ein Prompt für `fleet.py start <projekt> "…git reset --hard…"`, eine Commit-Message oder ein PR-Text. Führt eine Shell oder ein Interpreter den Text aus (`bash -c`, `sh -c`, `eval`, `ssh`, `python -c`, Heredoc in `python3 -`), zählt er weiter. Regeln, die auf Umleitungen und Pipes schauen (`> /etc/…`, `curl … | sh`, `dd of=/dev/…`, `chmod 777 /`), prüfen wie bisher den Rohtext.
+- `git reset --hard`: Rückfrage statt Sperre. Ohne Abfrage läuft es, wenn `git status --porcelain` in jedem Ziel-Repository leer ist (Arbeitsbaum aus `cwd`, `cd /pfad` oder `git -C /pfad`). Ungetrackte Dateien, ein unbekanntes Ziel (`ssh`, `bash -c`, `xargs`, `-C $VAR`) oder kein Repository führen zur Rückfrage. In `bypassPermissions` und `dontAsk` bleibt es dann gesperrt.
+- SQL `DROP DATABASE/TABLE/SCHEMA` und `TRUNCATE TABLE`: zählen nur noch, wenn ein SQL-Client (`mysql`, `mariadb`, `psql`, `sqlite3`, `duckdb`, `sqlcmd`, `prisma db execute` …) oder eine Shell den Text ausführt, nicht in `grep`-Mustern, Heredocs in Dateien oder Commit-Texten. Lokale Wegwerf-Datenbanken (`*_tmp`, `*_test`, `*scratch*`) laufen ohne Abfrage, alles andere fragt statt zu sperren. Als entfernt gelten `-h`/`--host` auf einen anderen Host als localhost, Verbindungs-URLs, `PGHOST`/`MYSQL_HOST`, `ssh` und `kubectl`; `prisma db execute` ohne `--url` (Ziel aus `DATABASE_URL`) fragt immer. `DELETE FROM … WHERE 1=1` bleibt gesperrt, aber ebenfalls nur, wenn es ausgeführt wird.
+- Base64: gesperrt wird nur noch, wenn dekodierter Inhalt an eine Shell oder einen Interpreter geht (`base64 -d | sh`, `bash -c "$(… | base64 -d)"`, `eval "$(base64 -d …)"`, `sh <(base64 -d …)`, `python -c` mit `b64decode` und `os.system`). Erwähnungen in Text und Dekodieren in eine Datei sind frei.
+- Mehrere Rückfragen eines Befehls werden gesammelt und in einer Meldung gestellt; eine Sperre hat immer Vorrang.
+
+### Fixed
+- `git rm` am Anfang eines Befehls schaltete die Prüfungen auf Formatieren, `dd` und Schreiben nach `/etc` für die ganze Befehlszeile ab (`git rm x && mkfs.ext4 …`). Die Ausnahme ist entfallen; `git rm` behandelt seit 3.4.1 der Tokenizer.
+- `docker system prune -af` wurde nicht erkannt, nur `-f` als eigenes Flag. Jetzt auch kombinierte Flags und `--force`.
+
+### Added
+- `tests/hooks/block-destructive-commands.test.sh`: 170 Fälle (vorher 91), neu für SQL, `git reset --hard` mit sauberem, geändertem und ungetracktem Repository, Argumente in Anführungszeichen, Base64 und die weiterhin gesperrten Fälle.
+
 ## 3.4.1 — 2026-11-30
 
 ### Fixed

@@ -1,15 +1,27 @@
 # block-destructive-commands.awk
-# Finds recursive rm in a shell command and decides whether every target is
-# clearly safe. Called by block-destructive-commands.sh with the command on
-# stdin. Prints exactly one word:
-#   OK        no recursive rm runs, or every target is inside a safe root
-#   ASK       a recursive rm with a target outside, or one the hook cannot resolve
-#   FALLBACK  the command could not be parsed (unbalanced quotes ...)
+# Reads a shell command like a shell and reports what it really runs. Called by
+# block-destructive-commands.sh with the command on stdin. Prints either the
+# single line
+#   FALLBACK      the command could not be parsed (unbalanced quotes ...)
+# or these lines:
+#   RM OK|ASK     OK: no recursive rm runs, or every target is inside a safe
+#                 root. ASK: a target outside, or one the hook cannot resolve.
+#   CODE <text>   the commands on one line, words with blanks (quoted data)
+#                 replaced by "_"; when a shell or interpreter runs text, that
+#                 text is appended. The text rules of the hook run on this.
+#   RESET <dir>   one line per directory a "git reset --hard" runs in; "?" when
+#                 the directory is unknown (eval, ssh, wrapper, -C $VAR ...)
+#   SQL OK|ASK    DROP DATABASE/TABLE/SCHEMA or TRUNCATE TABLE that a SQL
+#                 client or a shell runs. OK: only throwaway names (*_tmp,
+#                 *_test, *scratch*) and no remote host. Missing: none runs.
+#   SQLDEL        a DELETE FROM ... WHERE 1=1 that a SQL client or shell runs
+#   B64           base64-decoded content goes to a shell or interpreter
 #
 # Environment:
 #   HOOK_CWD    working directory of the session (from the hook input)
 #   HOOK_ROOTS  safe roots, one per line, most specific first
 #   HOME        roots equal to HOME are ignored
+#   PGHOST, MYSQL_HOST  a remote default host makes every SQL client remote
 #
 # rm counts only as a command: first word of a simple command, or a word of a
 # wrapper (sudo, xargs, find -exec, env ...). Text in quotes or in a here-doc is
@@ -110,6 +122,192 @@ function interp_eval(k, m,   q, v) {
     return 1
 }
 
+# Local database host: empty, localhost, loopback or a socket path.
+function islocal(h) {
+    h = lc(h); gsub(/^\[|\]$/, "", h)
+    return h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "." || h ~ /^\//
+}
+function hostbad(h, bad) { return bad || !islocal(h) }
+
+# 1 when a connection URL points to another machine or cannot be read.
+function urlremote(u,   h) {
+    u = lc(u)
+    if (u ~ /^file:/) return 0
+    if (u !~ /^[a-z0-9+.-]+:\/\//) return 1
+    h = u; sub(/^[^:]*:\/\//, "", h); sub(/[\/?].*$/, "", h); sub(/^.*@/, "", h)
+    if (h ~ /^\[/) sub(/\].*$/, "]", h)
+    else sub(/:.*$/, "", h)
+    return !islocal(h)
+}
+
+# Throwaway database or table: some part of a.b is *_tmp, *_test or *scratch*.
+function tmpname(x,   nc, C, k) {
+    gsub(/[`"\047\[\]]/, "", x)
+    if (x == "" || x ~ /[$*?{}]/) return 0
+    nc = split(lc(x), C, ".")
+    for (k = 1; k <= nc; k++) if (C[k] ~ /_tmp$|_test$|scratch/) return 1
+    return 0
+}
+
+# DROP / TRUNCATE / DELETE-all statements in a piece of text.
+function sqlscan(x,   t, rest, nm, cnt, ok) {
+    t = lc(x)
+    if (t ~ /(^|[^a-z0-9_])delete[ \t\n]+from[^;]*where[ \t\n]+1[ \t\n]*=[ \t\n]*1/) sqldel = 1
+    while (match(t, /(^|[^a-z0-9_])(drop[ \t\n]+(database|table|schema)|truncate[ \t\n]+table)([^a-z0-9_]|$)/)) {
+        sqlfound = 1
+        rest = substr(t, RSTART + RLENGTH - 1)
+        t = substr(t, RSTART + RLENGTH)
+        sub(/^[ \t\n]+/, "", rest)
+        if (rest ~ /^if[ \t\n]+exists[ \t\n]/) sub(/^if[ \t\n]+exists[ \t\n]+/, "", rest)
+        cnt = 0; ok = 1
+        while (match(rest, /^[^ \t\n,;()]+/)) {
+            nm = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
+            cnt++
+            if (!tmpname(nm)) ok = 0
+            sub(/^[ \t\n]+/, "", rest)
+            if (substr(rest, 1, 1) != ",") break
+            rest = substr(rest, 2); sub(/^[ \t\n]+/, "", rest)
+        }
+        if (cnt == 0 || !ok) sqlbad = 1
+    }
+}
+
+# Signs of another machine in text that a shell runs (bash -c, ssh ...).
+function textremote(x,   t, h) {
+    t = lc(x)
+    if (t ~ /(^|[^a-z0-9_.-])(ssh|kubectl|oc)[ \t]/) return 1
+    while (match(t, /(^|[ \t])(-h|--host|-s)[ \t=]*[^ \t\047";|&)]+/)) {
+        h = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+        sub(/^[ \t]*(-h|--host|-s)[ \t=]*/, "", h)
+        if (!islocal(h)) return 1
+    }
+    t = lc(x)
+    while (match(t, /[a-z0-9+.-]+:\/\/[^ \t\047";]+/)) {
+        h = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+        if (urlremote(h)) return 1
+    }
+    return 0
+}
+
+# SQL clients in one simple command; marks remote hosts.
+function sqlcmd(f, m,   k, k2, q, cl, v, lv, h, url, ub, urlset) {
+    for (k = f; k <= m; k++) {
+        cl = base(lc(A[k]))
+        if (cl == "ssh" || cl == "kubectl" || cl == "oc") sqlremote = 1
+        if (!(cl in SQLC)) continue
+        if (cl == "prisma") {
+            if (!(k + 2 <= m && lc(A[k + 1]) == "db" && lc(A[k + 2]) == "execute")) continue
+            sqlc = 1; url = ""; ub = 0; urlset = 0
+            for (q = k + 3; q <= m; q++) {
+                if (A[q] == "--url" && q < m) { url = A[q + 1]; ub = AB[q + 1]; urlset = 1 }
+                else if (A[q] ~ /^--url=/) { url = substr(A[q], 7); ub = AB[q]; urlset = 1 }
+            }
+            # Without --url the target comes from DATABASE_URL: unknown.
+            if (!urlset || ub || urlremote(url)) sqlremote = 1
+            continue
+        }
+        sqlc = 1
+        for (k2 = 1; k2 < f; k2++) {
+            v = A[k2]; lv = lc(v); h = v; sub(/^[^=]*=/, "", h)
+            if (lv ~ /^(pghost|mysql_host)=/ && hostbad(h, AB[k2])) sqlremote = 1
+            if (lv ~ /^database_url=/ && (AB[k2] || urlremote(h))) sqlremote = 1
+        }
+        if (cl in FILEDB) continue
+        for (q = k + 1; q <= m; q++) {
+            v = A[q]
+            if (v == "-h" || v == "--host" || (cl == "sqlcmd" && v == "-S")) {
+                if (q == m || hostbad(A[q + 1], AB[q + 1])) sqlremote = 1
+                q++; continue
+            }
+            if (v ~ /^--host=/) { if (hostbad(substr(v, 8), AB[q])) sqlremote = 1; continue }
+            if (v ~ /^-h[^-]/ || (cl == "sqlcmd" && v ~ /^-S./)) { if (hostbad(substr(v, 3), AB[q])) sqlremote = 1; continue }
+            if (v ~ /:\/\//) { if (AB[q] || urlremote(v)) sqlremote = 1; continue }
+            lv = lc(v)
+            if (lv ~ /(^|[ \t])host=/) {
+                h = lv; sub(/^(.*[ \t])?host=/, "", h); sub(/[ \t].*$/, "", h)
+                if (hostbad(h, AB[q])) sqlremote = 1
+            }
+        }
+    }
+}
+
+# Base64 decoding whose output a shell or interpreter runs: through a pipe
+# (base64 -d | sh) or a substitution (bash -c "$(base64 -d ...)", eval $(...),
+# sh <(base64 -d ...), $(base64 -d ...) as the command itself).
+function b64cmd(f, m, cmd0, op,   k, bk, hb, hd, isdec, xpipe, xsub) {
+    hb = 0; hd = 0; xpipe = 0; xsub = 0
+    if (cmd0 == "eval" || cmd0 == "source" || cmd0 == ".") { xpipe = 1; xsub = 1 }
+    for (k = f; k <= m; k++) {
+        bk = base(lc(A[k]))
+        if (lc(A[k]) ~ /base64/) hb = 1
+        if (A[k] ~ /^-[A-Za-z]*[dD][A-Za-z]*$/ || lc(A[k]) == "--decode") hd = 1
+        if (bk in PIPEX) { xpipe = 1; xsub = 1 }
+        else if (bk in SHELLS) xsub = 1
+        else if (bk ~ INTERP && interp_eval(k, m)) { xpipe = 1; xsub = 1 }
+    }
+    isdec = hb && hd
+    if (prevop[L] != "|") pb64[L] = 0
+    if (pb64[L] && xpipe) b64 = 1
+    if (cmdsub[L] && (xsub || (A[f] == "" && AB[f]))) b64 = 1
+    if (isdec || cmdsub[L]) lvlb64[L] = 1
+    pb64[L] = (op == "|") ? (pb64[L] || isdec) : 0
+    cmdsub[L] = 0
+}
+
+# Text that a shell runs: base64 decoding together with a way to run it.
+function textb64(x,   t) {
+    t = lc(x)
+    if (t !~ /base64([ \t][^|;&\n]*)?[ \t](-d|--decode)([ \t]|$)|b64decode|decodebytes|atob\(/) return 0
+    return t ~ /\|[ \t]*(sudo[ \t]+)?([^ \t|;&]*\/)?(sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|php)([ \t\n;&|)]|$)|(^|[^a-z0-9_])(eval|exec|system|popen|spawn|execsync)[ \t]*[( \t]|\$\(|`/
+}
+
+# git reset --hard: records the directory it runs in.
+function gitcmd(f, m, cs,   g, q, r, v, unk, dir, hard, ns, CS, t, p) {
+    for (g = f; g <= m; g++) {
+        if (base(lc(A[g])) != "git") continue
+        unk = 0
+        for (q = 1; q < g; q++) {
+            v = A[q]
+            if (lc(v) ~ /^git_(dir|work_tree)=/) unk = 1
+            if (q < f || v ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || v ~ /^-/) continue
+            if (!(base(lc(v)) in WRAPOK)) unk = 1
+        }
+        dir = ""; q = g + 1
+        while (q <= m) {
+            v = A[q]
+            if (v == "-C") {
+                if (q == m || AB[q + 1]) { unk = 1; q += 2; continue }
+                dir = (dir == "" || A[q + 1] ~ /^\//) ? A[q + 1] : dir "/" A[q + 1]
+                q += 2; continue
+            }
+            if (v == "-c" || v ~ /^--(namespace|exec-path|config-env)$/) { q += 2; continue }
+            if (v ~ /^--(git-dir|work-tree)/) { unk = 1; q += (v ~ /=/) ? 1 : 2; continue }
+            if (v ~ /^-/) { q++; continue }
+            break
+        }
+        if (q > m || lc(A[q]) != "reset") continue
+        hard = 0
+        for (r = q + 1; r <= m; r++) if (lc(A[r]) == "--hard") hard = 1
+        if (!hard) continue
+        if (unk) { RES[++nres] = "?"; continue }
+        if (dir ~ /^\//) { p = normpath(dir); RES[++nres] = (p == "") ? "?" : p; continue }
+        if (cs == UNK || cs == "") { RES[++nres] = "?"; continue }
+        ns = split(cs, CS, SEP)
+        for (t = 1; t <= ns; t++) {
+            p = (dir == "") ? CS[t] : normpath(CS[t] "/" dir)
+            RES[++nres] = (p == "") ? "?" : p
+        }
+    }
+}
+
+# Adds a simple command to the code view.
+function codeview(m, op,   k, t) {
+    t = ""
+    for (k = 1; k <= m; k++) t = t (k > 1 ? " " : "") (A[k] ~ /[ \t\n]/ ? "_" : A[k])
+    if (op == "\n" || op == "eoc") op = ";"
+    code = code t " " op " "
+}
+
 # Target of a cd: an absolute literal path, else unknown.
 function cdtarget(f, m,   k, v, p) {
     k = f + 1
@@ -144,6 +342,11 @@ function proc(op,   m, k, q, f, cmd0, bk, cdword, nv) {
     while (f <= m && (A[f] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || (A[f] in RESERVED))) f++
     if (f > m) return
     cmd0 = lc(A[f])
+
+    codeview(m, op)
+    sqlcmd(f, m)
+    b64cmd(f, m, cmd0, op)
+    gitcmd(f, m, nestedcd ? UNK : cur)
 
     if (cmd0 == "eval" || cmd0 == "source" || cmd0 == ".") eval_present = 1
     for (k = f; k <= m; k++) {
@@ -215,9 +418,16 @@ function endcmd(op) {
 
 function push(t) {
     st[++sp] = t
-    if (t != "D") { L++; nw[L] = 0; resetword(); redir[L] = 0; hstr[L] = 0; prevop[L] = "" }
+    if (t != "D") {
+        L++; nw[L] = 0; resetword(); redir[L] = 0; hstr[L] = 0; prevop[L] = ""
+        pb64[L] = 0; cmdsub[L] = 0; lvlb64[L] = 0
+    }
 }
-function pop() { if (st[sp] != "D") L--; sp-- }
+# A substitution that decoded base64 marks the command around it.
+function pop() {
+    if (st[sp] != "D") { if (lvlb64[L]) cmdsub[L - 1] = 1; L-- }
+    sp--
+}
 
 function readheredocs(pos,   k, j, line, cmp, body) {
     for (k = 1; k <= hq; k++) {
@@ -245,6 +455,15 @@ BEGIN {
     for (k in RW) RESERVED[RW[k]] = 1
     split("bash sh zsh dash ksh mksh fish csh tcsh eval su ssh parallel watch script awk gawk nawk mawk", SW, " ")
     for (k in SW) SHELLS[SW[k]] = 1
+    split("bash sh zsh dash ksh mksh fish csh tcsh ssh su", PW, " ")
+    for (k in PW) PIPEX[PW[k]] = 1
+    split("sudo env nice nohup time command exec builtin doas", WW, " ")
+    for (k in WW) WRAPOK[WW[k]] = 1
+    split("mysql mariadb mysqlsh psql pgcli mycli litecli sqlite3 sqlite duckdb sqlcmd clickhouse-client usql prisma", QW, " ")
+    for (k in QW) SQLC[QW[k]] = 1
+    split("sqlite3 sqlite duckdb litecli", FW, " ")
+    for (k in FW) FILEDB[FW[k]] = 1
+    envremote = (ENVIRON["PGHOST"] != "" && !islocal(ENVIRON["PGHOST"])) || (ENVIRON["MYSQL_HOST"] != "" && !islocal(ENVIRON["MYSQL_HOST"]))
     INTERP = "^(python[0-9.]*|pypy[0-9.]*|perl[0-9.]*|ruby|node|nodejs|php[0-9.]*|deno|bun|osascript|lua[0-9.]*|tclsh|rscript|pwsh|powershell)$"
 
     home = ENVIRON["HOME"]; sub(/\/$/, "", home)
@@ -265,6 +484,7 @@ BEGIN {
     n = length(s)
 
     ask = 0; eval_present = 0; data = ""; exe = ""; perr = 0; nestedcd = 0; hq = 0
+    code = ""; nres = 0; sqlc = 0; sqlremote = 0; sqlfound = 0; sqlbad = 0; sqldel = 0; b64 = 0
     sp = 0; L = 0; push("C")
 
     i = 1
@@ -372,6 +592,35 @@ BEGIN {
         if (sp != 1) perr = 1
     }
     if (perr) { print "FALLBACK"; exit }
-    if (ask || (eval_present && hasrm(data)) || hasrm(exe)) { print "ASK"; exit }
-    print "OK"
+    print ((ask || (eval_present && hasrm(data)) || hasrm(exe)) ? "RM ASK" : "RM OK")
+
+    # Text that runs: quoted data only when a shell or interpreter runs text.
+    run = exe
+    if (eval_present) run = data DSEP exe
+    nd = split(run, D, DSEP)
+
+    x = code
+    for (k = 1; k <= nd; k++) if (D[k] != "") x = x " ; " D[k]
+    gsub(/[\n\r]/, " ; ", x)
+    print "CODE " x
+
+    for (k = 1; k <= nd; k++)
+        if (lc(D[k]) ~ /git[ \t]([^;&|\n]*[ \t])?reset[ \t]([^;&|\n]*[ \t])?--hard/) RES[++nres] = "?"
+    for (k = 1; k <= nres; k++) print "RESET " RES[k]
+
+    # SQL counts when a client runs in the line or a shell runs text.
+    if (sqlc || nd > 0) {
+        nq = split(data DSEP exe, Qp, DSEP)
+        for (k = 1; k <= nq; k++) sqlscan(Qp[k])
+        sqlscan(code)
+        if (sqlfound || sqldel) {
+            for (k = 1; k <= nd; k++) if (textremote(D[k])) sqlremote = 1
+            if (envremote) sqlremote = 1
+        }
+    }
+    if (sqldel) print "SQLDEL"
+    if (sqlfound) print ((sqlbad || sqlremote) ? "SQL ASK" : "SQL OK")
+
+    for (k = 1; k <= nd; k++) if (textb64(D[k])) b64 = 1
+    if (b64) print "B64"
 }
