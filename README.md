@@ -103,7 +103,7 @@ In eingerichteten Projekten lassen sich Setup-/Operativ-Skills bei Bedarf via `/
 
 | Hook | Event | Description |
 |------|-------|-------------|
-| `block-destructive-commands` | PreToolUse | Blocks irreversible git/system commands (whitelists `git rm`). Reversible operations such as package scaffolding or forced installs are left to auto mode. Recursive `rm` inside the project, the session scratchpad or a temp directory runs; anywhere else it asks for confirmation |
+| `block-destructive-commands` | PreToolUse | Blocks irreversible git/system commands. Rules look only at what the command really runs: text in quotes or here-docs of other programs (prompts, commit messages, grep patterns) triggers nothing unless a shell or interpreter runs it. Reversible operations such as package scaffolding or forced installs are left to auto mode. Asks for confirmation instead of blocking for recursive `rm` outside the project, its worktree, the scratchpad and temp directories; `git reset --hard` with uncommitted changes (a clean tree runs); SQL `DROP`/`TRUNCATE` run by a client, except local throwaway databases (`*_tmp`, `*_test`, `*scratch*`) |
 | `session-land-the-plane` | SessionStart | Beads session handoff reminder |
 | `session-reflect` | SessionStart | Reminder to run /reflect at session end (if enabled) |
 | `session-review-reminder` | SessionStart | Reminder for uncommitted changes |
@@ -181,6 +181,7 @@ stemago-toolkit/
 │           ├── hooks.json        # Hook configuration
 │           └── scripts/
 │               ├── block-destructive-commands.sh
+│               ├── block-destructive-commands.awk
 │               ├── session-land-the-plane.sh
 │               ├── session-reflect.sh
 │               └── session-review-reminder.sh
